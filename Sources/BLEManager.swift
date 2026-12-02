@@ -302,6 +302,8 @@ class BLEManager: NSObject {
     /// 「Bluetooth LE HID Activity」把显示器点亮到锁屏（issue #15）。onScreenDidWake
     /// 用它区分这种"重连亮屏"和用户真的唤醒。
     private var sleepDisconnectAt: CFAbsoluteTime?
+    /// 上面那次断连是不是系统睡眠关蓝牙造成的（而非显示器睡眠中的 supervision timeout）。只在主线程读写。
+    private var sleepDisconnectBySystemSleep = false
     /// 判为重连亮屏的时间窗：断连后这么久内亮屏才算。
     private static let spuriousWakeWindow: CFTimeInterval = 10
     private var connectingStartTime: Date?  // Tracks when .connecting state began
@@ -404,6 +406,25 @@ class BLEManager: NSObject {
         }
     }
 
+    /// 显示器睡眠中链路断开（supervision timeout 或系统睡眠关蓝牙）时调用，在 BLE 队列上。
+    private func noteSleepTimeDisconnect(systemSleep: Bool) {
+        guard displaySleeping else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        DispatchQueue.main.async { [weak self] in
+            self?.sleepDisconnectAt = now
+            self?.sleepDisconnectBySystemSleep = systemSleep
+        }
+    }
+
+    /// IOPMrootDomain 的 "Wake Type"：最近一次唤醒的类型。
+    private static func lastWakeType() -> String? {
+        let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceNameMatching("IOPMrootDomain"))
+        guard root != 0 else { return nil }
+        defer { IOObjectRelease(root) }
+        return IORegistryEntryCreateCFProperty(root, "Wake Type" as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? String
+    }
+
     /// issue #15：显示器睡眠中链路意外断开（supervision timeout），macOS 随即自动重连已配对的
     /// HID 键盘，bluetoothd 声明 UserIsActive 把显示器点亮到锁屏——没有任何人碰键盘。
     /// 三条同时满足才判为这种"重连亮屏"，返回诊断文字，否则 nil：
@@ -417,16 +438,31 @@ class BLEManager: NSObject {
         sleepDisconnectAt = nil
         let sinceDisconnect = CFAbsoluteTimeGetCurrent() - at
         guard sinceDisconnect >= 0, sinceDisconnect <= Self.spuriousWakeWindow else { return nil }
+        // 系统睡眠后的唤醒：只认"由 UserActivity 断言升为 FullWake"——即 DarkWake 里 HID 键盘重连、
+        // bluetoothd 声明 UserIsActive 的情形（实测 macOS 27）。开盖、按键、电源键等真唤醒是别的类型，
+        // 这样合盖后 10 秒内再打开不会被误关屏。
+        var wakeNote = ""
+        if sleepDisconnectBySystemSleep {
+            let wakeType = Self.lastWakeType() ?? "nil"
+            guard wakeType == "UserActivity Assertion" else {
+                let msg = String(format: "Screen wake %.1fs after system sleep, wake type %@ → real wake", sinceDisconnect, wakeType)
+                Task { @MainActor in LogManager.shared.log(msg) }
+                return nil
+            }
+            wakeNote = ", system sleep, wake type \(wakeType)"
+        }
         let inputIdle = CGEventSource.secondsSinceLastEventType(
             .combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
         guard inputIdle > sinceDisconnect + 2 else {
             NSLog("BLEManager: wake %.1fs after sleep disconnect, but user input %.1fs ago → real wake",
                   sinceDisconnect, inputIdle)
+            let msg = String(format: "Screen wake %.1fs after sleep-time disconnect, input %.1fs ago → real wake", sinceDisconnect, inputIdle)
+            Task { @MainActor in LogManager.shared.log(msg) }
             return nil
         }
         guard Self.isScreenLocked() else { return nil }
         return String(format: "%.1fs after sleep-time disconnect, no input for %.0fs, screen locked",
-                      sinceDisconnect, inputIdle)
+                      sinceDisconnect, inputIdle) + wakeNote
     }
 
     private static func isScreenLocked() -> Bool {
@@ -2037,6 +2073,10 @@ extension BLEManager: CBCentralManagerDelegate {
                     cb(false)
                 }
                 onDeviceDisconnected?()
+                // 系统睡眠时 macOS 关掉蓝牙，链路走这里断开（不触发 didDisconnectPeripheral）。
+                // 随后的 DarkWake 里 HID 键盘重连会被记成「HID Activity」直接 FullWake 亮屏，
+                // 同样是重连亮屏（issue #15），一并记下。
+                noteSleepTimeDisconnect(systemSleep: true)
             }
             stopReconnectTimer()
 
@@ -2131,10 +2171,7 @@ extension BLEManager: CBCentralManagerDelegate {
         onDeviceDisconnected?()
 
         // 显示器睡眠中的意外断连：记下时刻，供 onScreenDidWake 识别随之而来的重连亮屏（issue #15）。
-        if displaySleeping && error != nil {
-            let now = CFAbsoluteTimeGetCurrent()
-            DispatchQueue.main.async { [weak self] in self?.sleepDisconnectAt = now }
-        }
+        if error != nil { noteSleepTimeDisconnect(systemSleep: false) }
 
         if !displaySleeping {
             startReconnectTimer()
