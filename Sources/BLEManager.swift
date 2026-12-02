@@ -352,6 +352,14 @@ class BLEManager: NSObject {
             nc.addObserver(self, selector: #selector(self.onScreenDidWake),
                            name: NSWorkspace.screensDidWakeNotification, object: nil)
 
+            // 「显示器关闭时保持 Mac 唤醒」：开关一变就立刻持有/释放断言。
+            // 该通知在改写默认值的线程上发出，可能不是主线程，所以投递到主队列。
+            NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification,
+                                                   object: nil, queue: .main) { [weak self] _ in
+                self?.updateKeepAwakeActivity()
+            }
+            self.updateKeepAwakeActivity()
+
         }
     }
 
@@ -360,19 +368,31 @@ class BLEManager: NSObject {
         Task { @MainActor in LogManager.shared.log("Screen sleep") }
         displaySleeping = true
         stopReconnectTimer()
-        // Prevent system from entering deep power saving that kills BLE connection.
-        // Without this, macOS drops BLE after ~1 min of sleep, device re-advertises,
-        // macOS reconnects HID keyboard → screen wakes → sleep → disconnect → repeat.
-        // 可在「功能 > 显示器关闭时保持 Mac 唤醒」关掉（issue #15）：链路照样会因 supervision
-        // timeout 掉线，而这个 assertion 让 Mac 整夜无法进入系统睡眠。
-        guard UserDefaults.standard.bool(forKey: AppDefaults.keepAwakeDuringDisplaySleepKey) else {
-            NSLog("BLEManager: keep-awake during display sleep is off, not holding idle-sleep assertion")
-            return
-        }
-        if sleepActivity == nil {
+        updateKeepAwakeActivity()
+    }
+
+    /// Prevent system from entering deep power saving that kills BLE connection.
+    /// Without this, macOS drops BLE after ~1 min of sleep, device re-advertises,
+    /// macOS reconnects HID keyboard → screen wakes → sleep → disconnect → repeat.
+    /// 可在「功能 > 显示器关闭时保持 Mac 唤醒」关掉（issue #15）：链路照样会因 supervision
+    /// timeout 掉线，而这个 assertion 让 Mac 整夜无法进入系统睡眠。
+    ///
+    /// 开关打开时**一直**持有，而不是等 screensDidSleep 再拿：实测 macOS 27 上 powerd 在关屏的
+    /// 同一刻释放「显示器亮着时不睡」断言，若用户空闲早已超过系统睡眠时间，4ms 后就发起系统
+    /// 睡眠，而 App 要约 90ms 后才收到 screensDidSleep，断言来得太晚，Mac 照样睡了。显示器亮着时
+    /// powerd 本来就阻止空闲睡眠，所以一直持有不改变亮屏时的行为。合盖睡眠不受该断言影响。
+    /// 只在主线程调用。
+    private func updateKeepAwakeActivity() {
+        let want = UserDefaults.standard.bool(forKey: AppDefaults.keepAwakeDuringDisplaySleepKey)
+        if want, sleepActivity == nil {
             sleepActivity = ProcessInfo.processInfo.beginActivity(
                 options: .idleSystemSleepDisabled,
                 reason: "Keep BLE connection alive during screen sleep")
+            NSLog("BLEManager: holding idle-sleep assertion (keep awake while display is off)")
+        } else if !want, let activity = sleepActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            sleepActivity = nil
+            NSLog("BLEManager: keep-awake during display sleep is off, released idle-sleep assertion")
         }
     }
 
@@ -381,10 +401,6 @@ class BLEManager: NSObject {
               deviceState.isConnected ? 1 : 0, isDeviceVerified ? 1 : 0)
         Task { @MainActor in LogManager.shared.log("Screen wake") }
         displaySleeping = false
-        if let activity = sleepActivity {
-            ProcessInfo.processInfo.endActivity(activity)
-            sleepActivity = nil
-        }
         if let reason = spuriousReconnectWakeReason() {
             // 只把显示器重新关掉；其余唤醒处理照常进行（App 侧 GATT 重连等）。
             // 显示器关闭后 onScreenDidSleep 会再次触发，状态自然回到睡眠。
